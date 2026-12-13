@@ -1,5 +1,7 @@
 """
 Кандидаты (регулярки) + LightGBM-ранкер с подбором гиперпараметров через Optuna.
+Финал: на train+val по N_FOLDS фолдам сравниваются 4 варианта (LightGBM; смесь с логистической регрессией;
+вторая модель поверх первой; смесь второй модели с первыми двумя). Для test берётся лучший по out-of-fold.
 Запуск из любой папки:  python model_testing/run_ranker.py [--mode fresh|resume|best] [--trials 60] [--timeout 1800]
   fresh  - подбор Optuna с нуля (старое исследование удаляется)
   resume - продолжить сохранённое исследование до --trials попыток всего
@@ -21,6 +23,9 @@ import optuna
 import pandas as pd
 import scipy.sparse as sp
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupKFold
+from sklearn.preprocessing import MaxAbsScaler
 from tqdm import tqdm
 
 from common import OUTPUT_DIR, VERTICALS, load, metric
@@ -41,7 +46,8 @@ args = parser.parse_args()
 
 N_TRIALS = args.trials
 OPTUNA_TIMEOUT = args.timeout or None
-FINAL_TREES_MULT = 1.15  # финальная модель учится на train+val, деревьев берём чуть больше
+N_FOLDS = 5
+FINAL_TREES_MULT = 1.1  # в фолде данных чуть больше, чем в train, деревьев берём чуть больше
 # быстрый поиск: высокий learning_rate и мало деревьев
 FAST_LR, FAST_MAX_TREES, FAST_PATIENCE = 0.1, 500, 30
 # доводка лучших параметров: низкий learning_rate и много деревьев
@@ -52,7 +58,7 @@ train, val, test = load()
 print("Строю признаки...")
 F = {"tr": build(train), "va": build(val), "te": build(test)}
 for k, v in F.items():
-    print(f"  {k}: {len(v[0])} кандидатов")
+    print(f"  {k}: {len(v['f'])} вариантов кандидатов")
 
 
 def labels(df, feats):
@@ -60,43 +66,52 @@ def labels(df, feats):
     return np.array([int(t == gold[d]) for t, d in zip(feats.t, feats.di)])
 
 
-ytr = labels(train, F["tr"][0])
-yva = labels(val, F["va"][0])
+ytr = labels(train, F["tr"]["f"])
+yva = labels(val, F["va"]["f"])
 
-num_cols = [c for c in F["tr"][0].columns if c not in ("di", "k", "t")]
-vec_left = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4), min_df=5, max_features=3000).fit(F["tr"][1])
-vec_right = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4), min_df=5, max_features=2000).fit(F["tr"][2])
-vec_prev = TfidfVectorizer(analyzer="word", ngram_range=(1, 2), min_df=5, max_features=1000).fit(F["tr"][4])
+num_cols = [c for c in F["tr"]["f"].columns if c not in ("di", "k", "t", "gid")]
+VECTORIZERS = {
+    "left": TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4), min_df=5, max_features=3000),
+    "right": TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4), min_df=5, max_features=2000),
+    "cand": TfidfVectorizer(analyzer="char", ngram_range=(1, 3), min_df=5, max_features=500),
+    "msg": TfidfVectorizer(analyzer="word", ngram_range=(1, 2), min_df=5, max_features=2000),
+    "prev": TfidfVectorizer(analyzer="word", ngram_range=(1, 2), min_df=5, max_features=1000),
+    "next": TfidfVectorizer(analyzer="word", ngram_range=(1, 2), min_df=5, max_features=1000),
+}
+for name, vec in VECTORIZERS.items():
+    vec.fit(F["tr"][name])
 
 
 def make_X(key):
-    f, left, right, _, prev = F[key]
-    return sp.hstack([
-        sp.csr_matrix(f[num_cols].fillna(-1).values.astype(float)),
-        vec_left.transform(left),
-        vec_right.transform(right),
-        vec_prev.transform(prev),
-    ]).tocsr()
+    return sp.hstack(
+        [sp.csr_matrix(F[key]["f"][num_cols].fillna(-1).values.astype(float))]
+        + [vec.transform(F[key][name]) for name, vec in VECTORIZERS.items()]
+    ).tocsr()
 
 
 Xtr, Xva, Xte = make_X("tr"), make_X("va"), make_X("te")
 print("Доля положительных кандидатов в train:", round(ytr.mean(), 4))
 
 
-def decode(df, feats, probs, thresholds, mode="prob"):
-    """Для каждого диалога берём кандидата с максимальной вероятностью (mode='prob')
-    или с максимальным значением цены (mode='maxval'), если вероятность выше порога вертикали."""
+def decode(df, feats, probs, thresholds):
+    """Вероятности вариантов одного упоминания суммируются (это одна цена в разных написаниях).
+    Берём лучшее упоминание, если сумма выше порога вертикали, и самое вероятное его написание."""
+    groups = {}  # (диалог, упоминание) -> [сумма, лучшая вероятность, лучший текст]
+    for d, g, t, p in zip(feats.di, feats.gid, feats.t, probs):
+        s = groups.setdefault((d, g), [0.0, -1.0, "NONE"])
+        s[0] += p
+        if p > s[1]:
+            s[1], s[2] = p, t
     best = {}
-    for d, t, v, p in zip(feats.di, feats.t, feats.v, probs):
-        if p < thresholds[df["vertical"].iloc[d]]:
-            continue
-        key = p if mode == "prob" else (v if v == v else -1, p)
-        if d not in best or key > best[d][0]:
-            best[d] = (key, t)
-    return [best[i][1] if i in best else "NONE" for i in range(len(df))]
+    for (d, _), (total, _, t) in groups.items():
+        score = min(total, 1.0)
+        if d not in best or score >= best[d][0]:  # при равенстве - более позднее предложение
+            best[d] = (score, t)
+    vert = df["vertical"].values
+    return [best[i][1] if i in best and best[i][0] >= thresholds[vert[i]] else "NONE" for i in range(len(df))]
 
 
-f_val = F["va"][0]
+f_val = F["va"]["f"]
 
 
 # ---------- подбор гиперпараметров (Optuna) ----------
@@ -131,17 +146,17 @@ def objective(trial):
         reg_lambda=trial.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
         scale_pos_weight=trial.suggest_float("scale_pos_weight", 1.0, 5.0),
     )
-    thr = trial.suggest_float("threshold", 0.2, 0.7)
+    thr = trial.suggest_float("threshold", 0.15, 0.7)
     model = fit_model(params, FAST_MAX_TREES, FAST_PATIENCE, [prune_callback(trial)])
     p = model.predict_proba(Xva)[:, 1]
-    pred = decode(val, f_val, p, {v: thr for v in VERTICALS}, "prob")
+    pred = decode(val, f_val, p, {v: thr for v in VERTICALS})
     trial.set_user_attr("best_iter", int(model.best_iteration_ or FAST_MAX_TREES))
     return metric(val, pred)["macro"]
 
 
 CONFIG_PATH = OUTPUT_DIR / "best_config.json"
 STUDY_DB = OUTPUT_DIR / "optuna_study.db"
-STUDY_NAME = "price_ranker"
+STUDY_NAME = "price_ranker_v2"  # новые признаки - старые попытки несравнимы
 OUTPUT_DIR.mkdir(exist_ok=True)
 storage = f"sqlite:///{STUDY_DB.as_posix()}"
 
@@ -210,8 +225,8 @@ print(f"\nДоводка: learning_rate {FAST_LR} -> {FINAL_LR}, до {FINAL_MAX
 refined_params = dict(best, learning_rate=FINAL_LR)
 refined = fit_model(refined_params, FINAL_MAX_TREES, FINAL_PATIENCE)
 p_ref = refined.predict_proba(Xva)[:, 1]
-th_scores = {round(float(th), 3): metric(val, decode(val, f_val, p_ref, {v: th for v in VERTICALS}, "prob"))["macro"]
-             for th in np.arange(0.2, 0.7001, 0.025)}
+th_scores = {round(float(th), 3): metric(val, decode(val, f_val, p_ref, {v: th for v in VERTICALS}))["macro"]
+             for th in np.arange(0.15, 0.7001, 0.025)}
 th_ref = max(th_scores, key=th_scores.get)
 print(f"  быстрая модель: macro-F1 {cfg['macro_f1_val']:.4f} | доведённая: {th_scores[th_ref]:.4f} "
       f"(порог {th_ref}, деревьев {refined.best_iteration_})")
@@ -228,26 +243,28 @@ else:
 print("Лучшая итерация:", model.best_iteration_, "| порог:", round(THRESHOLD, 3))
 
 print("\nМетрики на val:")
-for mode in ("prob", "maxval"):
-    for th in (0.3, 0.4, 0.5, round(THRESHOLD, 3)):
-        pred = decode(val, f_val, p_val, {v: th for v in VERTICALS}, mode)
-        print(f"  {mode:7s} thr={th}: {metric(val, pred)}")
+for th in (0.3, 0.4, 0.5, round(THRESHOLD, 3)):
+    pred = decode(val, f_val, p_val, {v: th for v in VERTICALS})
+    print(f"  thr={th}: {metric(val, pred)}")
+gold = val["target"].values
+found = {(d, t) for d, t in zip(f_val.di, f_val.t)}
+with_price = [i for i in range(len(val)) if gold[i] != "NONE"]
+print("Полнота кандидатов на val:", round(np.mean([(i, gold[i]) in found for i in with_price]), 4))
 
 # ---- разбор ошибок на val ----
 th_map = {v: THRESHOLD for v in VERTICALS}
-pred = decode(val, f_val, p_val, th_map, "prob")
+pred = decode(val, f_val, p_val, th_map)
 cand_sets = f_val.groupby("di").t.apply(set).to_dict()
-cat_ids = {c: [] for c in ("ok_price", "ok_none", "false_price", "missed_price",
-                           "wrong_price", "gold_not_in_candidates")}
+cat_ids = {c: [] for c in ("false_price", "missed_price", "wrong_price",
+                           "gold_not_in_candidates")}
 for i, (p, g) in enumerate(zip(pred, val["target"])):
-    if p == g:
-        cat_ids["ok_none" if g == "NONE" else "ok_price"].append(i)
-    elif g == "NONE":
-        cat_ids["false_price"].append(i)
-    elif p == "NONE":
-        cat_ids["missed_price"].append(i)
-    else:
-        cat_ids["wrong_price"].append(i)
+    if p != g:
+        if g == "NONE":
+            cat_ids["false_price"].append(i)
+        elif p == "NONE":
+            cat_ids["missed_price"].append(i)
+        else:
+            cat_ids["wrong_price"].append(i)
     if g != "NONE" and g not in cand_sets.get(i, set()):
         cat_ids["gold_not_in_candidates"].append(i)
 cats = {c: len(ids) for c, ids in cat_ids.items()}
@@ -257,11 +274,12 @@ print("\nРазбор ошибок на val:", cats)
 ERR_DIR = OUTPUT_DIR / "errors"
 ERR_DIR.mkdir(parents=True, exist_ok=True)
 
+
 cand_df = f_val.copy()
 cand_df["prob"] = p_val
-cand_df["left_ctx"] = F["va"][1]
-cand_df["right_ctx"] = F["va"][2]
-cand_df["prev_seller"] = F["va"][4]
+cand_df["left_ctx"] = F["va"]["left"]
+cand_df["right_ctx"] = F["va"]["right"]
+cand_df["prev_seller"] = F["va"]["prev"]
 cand_df["is_pred"] = [int(t == pred[d]) for t, d in zip(cand_df.t, cand_df.di)]
 cand_df["is_gold"] = [int(t == val["target"].iloc[d]) for t, d in zip(cand_df.t, cand_df.di)]
 cand_df = cand_df.rename(columns={"t": "cand_text", "v": "cand_value"})
@@ -306,18 +324,95 @@ for name, ids in cat_ids.items():
     dump_category(name, ids)
 print(f"Файлы с примерами ошибок записаны в: {ERR_DIR}")
 
-# ---- финальная модель на train+val и предсказание test ----
-n_final = int(BEST_ITER * FINAL_TREES_MULT)
-final = lgb.LGBMClassifier(n_estimators=n_final, random_state=SEED, n_jobs=-1,
-                           subsample_freq=1, verbose=-1, **final_params)
-final.fit(sp.vstack([Xtr, Xva]), np.concatenate([ytr, yva]))
-p_test = final.predict_proba(Xte)[:, 1]
-pred_test = decode(test, F["te"][0], p_test, th_map, "prob")
+# ---- финал: сравниваем варианты по out-of-fold на train+val, для test берём лучший ----
+X_all = sp.vstack([Xtr, Xva]).tocsr()
+y_all = np.concatenate([ytr, yva])
+df_all = pd.concat([train, val], ignore_index=True)
+f_all = pd.concat([F["tr"]["f"], f_val.assign(di=f_val.di + len(train))], ignore_index=True)
+f_test = F["te"]["f"]
+folds = list(GroupKFold(N_FOLDS).split(X_all, y_all, groups=f_all.di))
+
+
+def cross_fit(make_model, X, X_test):
+    """Возвращает out-of-fold вероятности для train+val и среднее N_FOLDS моделей для test."""
+    oof, p_te = np.zeros(X.shape[0]), np.zeros(X_test.shape[0])
+    for fit_idx, hold_idx in folds:
+        m = make_model().fit(X[fit_idx], y_all[fit_idx])
+        oof[hold_idx] = m.predict_proba(X[hold_idx])[:, 1]
+        p_te += m.predict_proba(X_test)[:, 1] / N_FOLDS
+    return oof, p_te
+
+
+n_final = max(int(BEST_ITER * FINAL_TREES_MULT), 1)
+print(f"\n[1/3] LightGBM по фолдам (деревьев: {n_final})...")
+lgb_oof, lgb_te = cross_fit(
+    lambda: lgb.LGBMClassifier(n_estimators=n_final, random_state=SEED, n_jobs=-1,
+                               subsample_freq=1, verbose=-1, **final_params),
+    X_all, Xte)
+
+print("[2/3] Логистическая регрессия по фолдам...")
+scaler = MaxAbsScaler().fit(X_all)
+lr_oof, lr_te = cross_fit(lambda: LogisticRegression(C=4, max_iter=1000, solver="liblinear"),
+                          scaler.transform(X_all).tocsr(), scaler.transform(Xte).tocsr())
+
+
+def stage2_features(feats, p, p_lr):
+    """Признаки второй модели: уверенность первых двух и положение кандидата среди остальных в диалоге."""
+    s = pd.DataFrame(dict(di=feats.di.values, gid=feats.gid.values, p=p, lr=p_lr))
+    s["group_sum"] = s.groupby(["di", "gid"]).p.transform("sum")
+    d = s.groupby("di")
+    stacked = np.c_[
+        p, p_lr, s.group_sum,
+        d.p.transform("max"), d.p.transform("sum"), p / (d.p.transform("max") + 1e-9),
+        s.group_sum - d.group_sum.transform("max"), d.group_sum.rank(ascending=False, method="dense"),
+        d.lr.transform("max"),
+    ]
+    return np.hstack([stacked, feats[num_cols].fillna(-1).values.astype(float)])
+
+
+print("[3/3] Вторая модель поверх первых двух...")
+st_oof, st_te = cross_fit(
+    lambda: lgb.LGBMClassifier(n_estimators=300, learning_rate=0.03, num_leaves=31, min_child_samples=80,
+                               colsample_bytree=0.7, subsample=0.8, subsample_freq=1, reg_lambda=2.0,
+                               random_state=SEED, n_jobs=-1, verbose=-1),
+    stage2_features(f_all, lgb_oof, lr_oof), stage2_features(f_test, lgb_te, lr_te))
+
+blend_oof, blend_te = 0.65 * lgb_oof + 0.35 * lr_oof, 0.65 * lgb_te + 0.35 * lr_te
+VARIANTS = {
+    "lgbm": (lgb_oof, lgb_te),
+    "lgbm+logreg": (blend_oof, blend_te),
+    "stage2": (st_oof, st_te),
+    "stage2+blend": ((st_oof + blend_oof) / 2, (st_te + blend_te) / 2),
+}
+
+grid = [round(float(x), 3) for x in np.arange(0.15, 0.7001, 0.025)]
+
+
+def tune_thresholds(p):
+    scores = {th: metric(df_all, decode(df_all, f_all, p, {v: th for v in VERTICALS})) for th in grid}
+    common_th = max(grid, key=lambda th: scores[th]["macro"])
+    # F1 каждой вертикали зависит только от её порога; тянем к общему, чтобы не переобучиться
+    return {v: round((max(grid, key=lambda th: scores[th][v]) + common_th) / 2, 3) for v in VERTICALS}
+
+
+print("\nСравнение вариантов, OOF (train+val):")
+results = {}
+for name, (p_oof, p_te) in VARIANTS.items():
+    th = tune_thresholds(p_oof)
+    m = metric(df_all, decode(df_all, f_all, p_oof, th))
+    results[name] = (m["macro"], th, p_te)
+    print(f"  {name:13s} {m}")
+
+best_name = max(results, key=lambda n: results[n][0])
+_, best_th, p_test = results[best_name]
+print(f"Для test выбран вариант: {best_name} | пороги: {best_th}")
+
+pred_test = decode(test, f_test, p_test, best_th)
 
 OUTPUT_DIR.mkdir(exist_ok=True)
 out = pd.DataFrame({"chat_id": test["chat_id"], "target_price": pred_test})
 out.to_csv(OUTPUT_DIR / "answer.csv", index=False, encoding="utf-8")
-check = pd.read_csv(OUTPUT_DIR / "answer.csv", dtype=str)
+check = pd.read_csv(OUTPUT_DIR / "answer.csv", dtype=str, keep_default_na=False)
 print("\nanswer.csv:", check.shape, "| уникальных chat_id:", check.chat_id.nunique(),
-      "| пустых:", int(check.target_price.isna().sum()),
+      "| пустых:", int((check.target_price == "").sum()),
       "| доля с ценой:", round((check.target_price != "NONE").mean(), 3))

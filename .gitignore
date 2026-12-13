@@ -5,8 +5,8 @@ __pycache__/
 *.py[cod]
 data/
 cleaned_data/
-model_testing/classic_ML/output/
-model_testing/token_classification/output/
+models/classic_ML/output/
+models/token_classification/output/
 *.pt
 *.pth
 *.bin

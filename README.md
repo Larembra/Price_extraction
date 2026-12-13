@@ -8,8 +8,8 @@
 - `clean_data.py` — очистка и коррекция таргетов по правилам EDA-ноутбуков.
 - `cleaned_data/` — результат очистки, вход для моделей.
 - `notebooks/EDA/` — разведочный анализ выборок.
-- `model_testing/classic_ML/` — генерация ценовых кандидатов и LightGBM-ранкер.
-- `model_testing/token_classification/` — BIO-разметка, BERT token classification с LoRA, оценка и предсказания.
+- `models` — генерация ценовых кандидатов и LightGBM-ранкер.
+- `models` — BIO-разметка, BERT token classification с LoRA, оценка и предсказания.
 
 ## Подготовка окружения
 
@@ -38,7 +38,7 @@ python clean_data.py
 Обычный запуск обучает модель только на train, оценивает её на val, подбирает порог и правило декодирования, затем сохраняет train-only чекпойнт:
 
 ```powershell
-python model_testing\token_classification\run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64
+python models\token_classification\run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64
 ```
 
 По умолчанию используется `cointegrated/rubert-tiny2` и LoRA. `--full-finetune` отключает LoRA. Для продолжения обучения с последнего train-only чекпойнта используйте `--mode resume`; при необходимости путь можно задать через `--checkpoint`.
@@ -46,7 +46,7 @@ python model_testing\token_classification\run_token_classification.py --mode fre
 Флаг `--fit-on-validation` запускает отдельное обучение `validation_model` только на val. Число эпох берётся из лучшей эпохи, выбранной early stopping при обучении на train. После этого модель делает предсказания для test:
 
 ```powershell
-python model_testing\token_classification\run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64 --fit-on-validation
+python models\token_classification\run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64 --fit-on-validation
 ```
 
 Основные параметры:
@@ -58,7 +58,7 @@ python model_testing\token_classification\run_token_classification.py --mode fre
 - `--lora-rank`, `--lora-alpha`, `--lora-dropout` — параметры LoRA.
 - `--batch-size`, `--max-length`, `--stride` — размер батча и параметры окон токенизации.
 
-В `model_testing/token_classification/output/` сохраняются `train_model/`, `validation_model/`, `answer.csv` и `validation_summary.json`. `train_model/` обучается только на train и подходит для resume с оценкой на val. `validation_model/` обучается только на val; метрики val для этой модели не считаются, поскольку она видела эти метки при обучении.
+В `models` сохраняются `train_model/`, `validation_model/`, `answer.csv` и `validation_summary.json`. `train_model/` обучается только на train и подходит для resume с оценкой на val. `validation_model/` обучается только на val; метрики val для этой модели не считаются, поскольку она видела эти метки при обучении.
 
 Метрики val печатаются по четырём вертикалям и macro-F1. Также печатаются категории верных ответов и ошибок, включая случаи, где целевой фрагмент не найден в кандидатах.
 
@@ -70,4 +70,4 @@ python model_testing\token_classification\run_token_classification.py --mode fre
 python model_testing\classic_ML\run_ranker.py
 ```
 
-Скрипт печатает метрики и разбор ошибок на val, а предсказания сохраняет в `model_testing/classic_ML/output/answer.csv`.
+Скрипт печатает метрики и разбор ошибок на val, а предсказания сохраняет в `models`.

@@ -222,7 +222,7 @@ def choose_validation_rule(frame, candidates):
     best = None
     print("\nМетрики на val:")
     for mode in ("prob", "maxval"):
-        for threshold in (0.25, 0.4, 0.5, 0.6, 0.75):
+        for threshold in (0.25, 0.4, 0.5, 0.6, 0.75, 0.8, 0.9):
             pred = decode_predictions(frame, candidates, threshold, mode)
             scores = metric(frame, pred)
             print(f"  {mode:7s} thr={threshold}: {scores}")

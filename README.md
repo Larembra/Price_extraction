@@ -1,73 +1,91 @@
-# Price extraction
+# Извлечение цены из диалогов Авито
 
-Проект извлекает из анонимизированных переписок цену, приемлемую для покупателя. Входные диалоги положите в `data/`, очищенные копии создаются в `cleaned_data/`. Исходные CSV скрипты очистки не перезаписывают.
+Проект предсказывает максимальную цену, которую покупатель обозначил как приемлемую. В корне ожидаются исходные `data/train.csv`, `data/val.csv` и `data/test.csv`. Очистка создаёт копии в `cleaned_data/` и не изменяет исходные файлы.
 
 ## Структура
 
-- `data/` — создайте и положите в неё исходные `train.csv`, `val.csv`, `test.csv`.
-- `clean_data.py` — очистка и коррекция таргетов по правилам EDA-ноутбуков.
-- `cleaned_data/` — результат очистки, вход для моделей.
-- `notebooks/EDA/` — разведочный анализ выборок.
-- `models` — генерация ценовых кандидатов и LightGBM-ранкер.
-- `models` — BIO-разметка, BERT token classification с LoRA, оценка и предсказания.
+- `data/` — исходные CSV.
+- `clean_data.py` — очистка данных и исправление размеченных аномалий по правилам EDA-ноутбуков.
+- `cleaned_data/` — обработанные CSV, используемые моделями.
+- `models/classic_ML/` — генерация ценовых кандидатов, LightGBM и ансамбли.
+- `models/token_classification/` — BIO-разметка и token classification на `cointegrated/rubert-tiny2` с LoRA.
+- `notebooks/EDA/` — разведочный анализ.
 
-## Подготовка окружения
+## Окружение
 
-Активируйте Conda-окружение с PyTorch, совместимым с вашей версией CUDA, затем установите остальные зависимости:
+На macOS/Linux:
 
-```powershell
-conda activate mirea-torch
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python -c "import torch; print(torch.cuda.is_available(), torch.version.cuda); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
 ```
 
-При первом запуске token classification модель `cointegrated/rubert-tiny2` загружается из Hugging Face и далее берётся из локального кэша.
-
-## Очистка данных
-
-Запускайте из корня проекта:
+В Windows PowerShell:
 
 ```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+Для token classification при первом запуске скачивается `cointegrated/rubert-tiny2`; последующие запуски используют кэш Hugging Face.
+
+## Подготовка данных и запуск
+
+Положите исходные файлы в `data/` и из корня проекта выполните:
+
+```bash
 python clean_data.py
 ```
 
-Скрипт сохраняет `train.csv`, `val.csv` и `test.csv` в `cleaned_data/`.
+Скрипт создаст `cleaned_data/train.csv`, `cleaned_data/val.csv` и `cleaned_data/test.csv`. Оба решения читают данные из `cleaned_data/`.
 
-## Token classification
+### Classic ML
 
-Обычный запуск обучает модель только на train, оценивает её на val, подбирает порог и правило декодирования, затем сохраняет train-only чекпойнт:
+Полный запуск начинает подбор Optuna с нуля, оценивает варианты на val и сохраняет предсказания test:
 
-```powershell
-python models\token_classification\run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64
+```bash
+python models/classic_ML/run_ranker.py --mode fresh --trials 100 --timeout 1800
 ```
 
-По умолчанию используется `cointegrated/rubert-tiny2` и LoRA. `--full-finetune` отключает LoRA. Для продолжения обучения с последнего train-only чекпойнта используйте `--mode resume`; при необходимости путь можно задать через `--checkpoint`.
+`--mode resume` продолжает сохранённое исследование; `--mode best` использует `best_config.json`, если подбор уже выполнялся. Результаты и артефакты находятся в `models/classic_ML/output/`: `answer.csv`, конфигурация Optuna и CSV с примерами ошибок по категориям.
 
-Флаг `--fit-on-validation` запускает отдельное обучение `validation_model` только на val. Число эпох берётся из лучшей эпохи, выбранной early stopping при обучении на train. После этого модель делает предсказания для test:
+### Token classification
 
-```powershell
-python models\token_classification\run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64 --fit-on-validation
+Обычный запуск обучает модель только на train, на каждой эпохе оценивает её на val, выбирает порог и правило декодирования по macro-F1, применяет early stopping и сохраняет лучший train-only чекпойнт:
+
+```bash
+python models/token_classification/run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64
 ```
 
-Основные параметры:
+Метрики по вертикалям, macro-F1 и счётчики ошибок выводятся в консоль и сохраняются в `models/token_classification/output/validation_summary.json`. Чекпойнт `train_model/` можно продолжить с `--mode resume`.
 
-- `--model` — Hugging Face модель; по умолчанию `cointegrated/rubert-tiny2`.
-- `--patience` — число эпох без улучшения val macro-F1 до остановки.
-- `--lr-patience`, `--lr-factor`, `--min-learning-rate` — параметры `ReduceLROnPlateau`.
-- `--dropout` — dropout энкодера и классификационной головы.
-- `--lora-rank`, `--lora-alpha`, `--lora-dropout` — параметры LoRA.
-- `--batch-size`, `--max-length`, `--stride` — размер батча и параметры окон токенизации.
+Флаг `--fit-on-validation` дополнительно обучает отдельную `validation_model` только на val — столько эпох, сколько выбрал early stopping на этапе train — и создаёт `answer.csv` для test:
 
-В `models` сохраняются `train_model/`, `validation_model/`, `answer.csv` и `validation_summary.json`. `train_model/` обучается только на train и подходит для resume с оценкой на val. `validation_model/` обучается только на val; метрики val для этой модели не считаются, поскольку она видела эти метки при обучении.
-
-Метрики val печатаются по четырём вертикалям и macro-F1. Также печатаются категории верных ответов и ошибок, включая случаи, где целевой фрагмент не найден в кандидатах.
-
-## Classic ML
-
-Ранкер использует очищенные данные из `cleaned_data/`:
-
-```powershell
-python model_testing\classic_ML\run_ranker.py
+```bash
+python models/token_classification/run_token_classification.py --mode fresh --epochs 10 --max-length 256 --stride 64 --fit-on-validation
 ```
 
-Скрипт печатает метрики и разбор ошибок на val, а предсказания сохраняет в `models`.
+`validation_model/` видела метки val при обучении, поэтому оценивать её на той же val нельзя. Метрики в `validation_summary.json` относятся к модели, обученной на train до этого дополнительного этапа.
+
+По умолчанию token classification использует LoRA. `--full-finetune` включает полное дообучение. Порог остановки задаёт `--patience`; параметры `--lr-patience`, `--lr-factor` и `--min-learning-rate` управляют `ReduceLROnPlateau`.
+
+## Используемые модели и результат
+
+- **Classic ML** сначала извлекает ценовые кандидаты регулярными выражениями и формирует для них числовые, контекстные и TF-IDF признаки. Кандидатов ранжируют LightGBM и логистическая регрессия; скрипт сравнивает LightGBM, их смесь, LightGBM второго уровня и смесь второго уровня с базовыми моделями. Лучший результат показал classic_ML: macro-F1 `0.86081` (Goods `0.918`, Realty `0.914`, Services `0.686`, Transport `0.926`).
+- **Token classification** использует предобученный `cointegrated/rubert-tiny2` с токенными метками BIO: `O`, `B-PRICE`, `I-PRICE`. По умолчанию энкодер дообучается через LoRA в query/value слоях внимания, а классификационная голова обучается полностью. Модель размечает ценовой фрагмент в сериализованном диалоге со сторонами покупателя и продавца.
+
+## Как проверялось качество
+
+В обоих решениях качество до предсказания test проверяется на отложенной `val` по точному совпадению текста цены и macro-F1 по четырём вертикалям.
+
+- **Classic ML:** Optuna максимизирует macro-F1 на val; early stopping использует val, затем скрипт печатает F1 для вертикалей и разбирает ошибки на `false_price`, `missed_price`, `wrong_price` и `gold_not_in_candidates`. Примеры диалогов и кандидатов сохраняются в `models/classic_ML/output/errors/`. Для сравнения финальных вариантов также печатается out-of-fold macro-F1 на объединённых train+val.
+- **Token classification:** после каждой эпохи скрипт проверяет варианты порога и декодирования на val, выбирает лучший macro-F1, печатает F1 по вертикалям и категории ошибок, включая пропущенные цены и случаи, где золотой фрагмент не совпал с извлечённым. Early stopping и снижение learning rate также контролируются по val.
+
+В сохранённой проверке token classification macro-F1 на val составил `0.7699`; по Services результат заметно ниже остальных вертикалей (`0.5432`), поэтому для этой вертикали особенно полезен отдельный разбор ошибок.
+
+## Пример ошибки, которая подсказала, как увеличить итоговую метрику
+
+Пример ошибки, повлиявшей на доработку Classic ML: парсер некорректно обрабатывал числа, в которых апостроф разделяет тысячи, и мог выделить только часть суммы. Тогда правильной цены не было среди кандидатов, и ранкер не мог её предсказать. После исправления парсер стал распознавать такую запись целиком. На отложенной выборке `val` число диалогов с ценой, отсутствовавшей среди кандидатов, сократилось с 40 до 5. В итоге после исправления этой ошибки Макро-F1 на test вырос с 0.82 до 0.85.

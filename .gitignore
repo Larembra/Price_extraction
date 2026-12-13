@@ -1,0 +1,14 @@
+.venv/
+.idea/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+data/
+cleaned_data/
+model_testing/classic_ML/output/
+model_testing/token_classification/output/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.log
